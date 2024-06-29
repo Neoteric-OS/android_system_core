@@ -35,6 +35,8 @@ the user.
 import sys
 import tarfile
 
+import utils.transport
+import utils.session
 # The bootchart timestamps are 200ms apart, but the USER_HZ value is not
 # reported in the bootchart, so we use the first two timestamps to calculate
 # the wall clock time of a jiffy.
