@@ -135,8 +135,17 @@ android::base::unique_fd OpenFile(const FlashingPlan* fp, const char* fname) {
 SparsePtr SparseForSuper(const char* fname, int64_t file_size, android::fs_mgr::Partition* p) {
     struct fastboot_buffer buf;
 
-    SparsePtr sparse_file = SparsePtr(
-            sparse_file_new(android::fs_mgr::kDefaultBlockSize, file_size), sparse_file_destroy);
+    uint64_t max_size = file_size;
+    for (const auto& extent : p->extents()) {
+        auto e = extent->AsLinearExtent();
+        if (e) {
+            uint64_t extent_end = (e->physical_sector() + extent->num_sectors()) * LP_SECTOR_SIZE;
+            max_size = std::max(max_size, extent_end);
+        }
+    }
+
+    SparsePtr sparse_file = SparsePtr(sparse_file_new(android::fs_mgr::kDefaultBlockSize, max_size),
+                                      sparse_file_destroy);
     uint64_t offset = 0;
     for (const auto& extent : p->extents()) {
         auto e = extent->AsLinearExtent();

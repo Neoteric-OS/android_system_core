@@ -153,6 +153,11 @@ bool should_flash_in_userspace(const ImageSource* source, const std::string& par
 bool is_userspace_fastboot(fastboot::IFastBootDriver* fb);
 void do_flash(const char* pname, const char* fname, const bool apply_vbmeta,
               const FlashingPlan* fp);
+void do_fetch(const std::string& partition, const std::string& slot_override,
+              const std::string& outfile, fastboot::IFastBootDriver* fb, int64_t offset = -1,
+              int64_t size = -1);
+void do_fetch(std::vector<std::string>* args, const std::string& slot_override,
+              fastboot::IFastBootDriver* fb);
 void do_for_partitions(fastboot::IFastBootDriver* fb, const std::string& part,
                        const std::string& slot, const std::function<void(const std::string&)>& func,
                        bool force_slot);

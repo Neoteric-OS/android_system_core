@@ -26,7 +26,12 @@
 #include "fastboot_test.h"
 
 using namespace fastboot;
+using ::testing::_;
+using ::testing::DoAll;
+using ::testing::InSequence;
 using ::testing::NiceMock;
+using ::testing::Return;
+using ::testing::SetArgPointee;
 
 TEST(FastBoot, ParseOsPatchLevel) {
     FastBootTool fb;
@@ -315,6 +320,90 @@ TEST_F(FlashingTest, Bug432012986) {
     // to split 1 block.
     fp_.sparse_limit = kBlockSize * 2;
     do_flash("test", tmp.path, false, &fp_);
+}
+
+TEST_F(FlashingTest, FetchRangeAndChunking) {
+    TemporaryFile tmp;
+    ASSERT_GE(tmp.fd, 0);
+
+    EXPECT_CALL(fb_, GetVar("has-slot:super", _, _))
+            .WillRepeatedly(DoAll(SetArgPointee<1>("no"), Return(RetCode::SUCCESS)));
+    EXPECT_CALL(fb_, GetVar("max-fetch-size", _, _))
+            .WillRepeatedly(DoAll(SetArgPointee<1>("0x1000"), Return(RetCode::SUCCESS)));
+    EXPECT_CALL(fb_, GetVar("partition-size:super", _, _))
+            .WillRepeatedly(DoAll(SetArgPointee<1>("0x5000"), Return(RetCode::SUCCESS)));
+
+    {
+        InSequence seq;
+        EXPECT_CALL(fb_, FetchToFd("super", _, 0x1000, 0x1000, _, _))
+                .WillOnce(Return(RetCode::SUCCESS));
+        EXPECT_CALL(fb_, FetchToFd("super", _, 0x2000, 0x500, _, _))
+                .WillOnce(Return(RetCode::SUCCESS));
+    }
+
+    std::vector<std::string> args = {"super", tmp.path, "0x1000", "0x1500"};
+    do_fetch(&args, "", &fb_);
+    EXPECT_TRUE(args.empty());
+}
+
+TEST_F(FlashingTest, FetchOffsetToEndOfPartition) {
+    TemporaryFile tmp;
+    ASSERT_GE(tmp.fd, 0);
+
+    EXPECT_CALL(fb_, GetVar("has-slot:super", _, _))
+            .WillRepeatedly(DoAll(SetArgPointee<1>("no"), Return(RetCode::SUCCESS)));
+    EXPECT_CALL(fb_, GetVar("max-fetch-size", _, _))
+            .WillRepeatedly(DoAll(SetArgPointee<1>("0x2000"), Return(RetCode::SUCCESS)));
+    EXPECT_CALL(fb_, GetVar("partition-size:super", _, _))
+            .WillRepeatedly(DoAll(SetArgPointee<1>("0x3000"), Return(RetCode::SUCCESS)));
+
+    EXPECT_CALL(fb_, FetchToFd("super", _, 0x2000, 0x1000, _, _))
+            .WillOnce(Return(RetCode::SUCCESS));
+
+    std::vector<std::string> args = {"super", tmp.path, "0x2000"};
+    do_fetch(&args, "", &fb_);
+    EXPECT_TRUE(args.empty());
+}
+
+TEST_F(FlashingTest, FetchSizeExceedingPartitionSizeDies) {
+    TemporaryFile tmp;
+    ASSERT_GE(tmp.fd, 0);
+
+    ON_CALL(fb_, GetVar("has-slot:super", _, _))
+            .WillByDefault(DoAll(SetArgPointee<1>("no"), Return(RetCode::SUCCESS)));
+    ON_CALL(fb_, GetVar("max-fetch-size", _, _))
+            .WillByDefault(DoAll(SetArgPointee<1>("0x2000"), Return(RetCode::SUCCESS)));
+    ON_CALL(fb_, GetVar("partition-size:super", _, _))
+            .WillByDefault(DoAll(SetArgPointee<1>("0x3000"), Return(RetCode::SUCCESS)));
+
+    EXPECT_DEATH(do_fetch("super", "", tmp.path, &fb_, 0x2000, 0x10000),
+                 "Fetch size .* at offset .* exceeds partition super size");
+}
+
+TEST_F(FlashingTest, FetchOffsetBeyondPartitionSizeDies) {
+    TemporaryFile tmp;
+    ASSERT_GE(tmp.fd, 0);
+
+    ON_CALL(fb_, GetVar("has-slot:super", _, _))
+            .WillByDefault(DoAll(SetArgPointee<1>("no"), Return(RetCode::SUCCESS)));
+    ON_CALL(fb_, GetVar("max-fetch-size", _, _))
+            .WillByDefault(DoAll(SetArgPointee<1>("0x1000"), Return(RetCode::SUCCESS)));
+    ON_CALL(fb_, GetVar("partition-size:super", _, _))
+            .WillByDefault(DoAll(SetArgPointee<1>("0x2000"), Return(RetCode::SUCCESS)));
+
+    EXPECT_DEATH(do_fetch("super", "", tmp.path, &fb_, 0x2000, 0x1000),
+                 "Fetch offset .* is beyond partition super size");
+}
+
+TEST_F(FlashingTest, FetchInvalidArgsDies) {
+    TemporaryFile tmp;
+    ASSERT_GE(tmp.fd, 0);
+
+    std::vector<std::string> bad_offset = {"super", tmp.path, "not_a_number"};
+    EXPECT_DEATH(do_fetch(&bad_offset, "", &fb_), "invalid offset 'not_a_number'");
+
+    std::vector<std::string> zero_size = {"super", tmp.path, "0", "0"};
+    EXPECT_DEATH(do_fetch(&zero_size, "", &fb_), "invalid size '0'");
 }
 
 int main(int argc, char* argv[]) {

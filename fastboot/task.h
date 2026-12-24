@@ -24,6 +24,16 @@ struct FlashingPlan;
 struct Image;
 using ImageEntry = std::pair<const Image*, std::string>;
 
+namespace android {
+namespace fs_mgr {
+class Partition;
+}  // namespace fs_mgr
+}  // namespace android
+
+// Generate a sparse image where extents from LpMetadata partition |p| are
+// filled with data from |fname|. Exposed for testing.
+SparsePtr SparseForSuper(const char* fname, int64_t file_size, android::fs_mgr::Partition* p);
+
 class FlashTask;
 class RebootTask;
 class UpdateSuperTask;

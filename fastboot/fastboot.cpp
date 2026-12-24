@@ -601,7 +601,9 @@ static int show_help() {
             " snapshot-update merge      On devices that support snapshot-based updates, finish\n"
             "                            an in-progress update if it is in the \"merging\"\n"
             "                            phase.\n"
-            " fetch PARTITION OUT_FILE   Fetch a partition image from the device."
+            " fetch PARTITION OUT_FILE [OFFSET [SIZE]]\n"
+            "                            Fetch a partition image from the device, optionally\n"
+            "                            specifying a range (offset and size in bytes)."
             "\n"
             "boot image:\n"
             " boot KERNEL [RAMDISK [SECOND]]\n"
@@ -1423,9 +1425,18 @@ void do_for_partitions(IFastBootDriver* fb, const std::string& part, const std::
 }
 
 // Fetch a partition from the device to a given fd. This is a wrapper over FetchToFd to fetch
-// the full image.
+// the full image, or a partial range if offset/size are specified.
+static std::string next_arg(std::vector<std::string>* args);
+
 static uint64_t fetch_partition(const std::string& partition, borrowed_fd fd,
-                                fastboot::IFastBootDriver* fb) {
+                                fastboot::IFastBootDriver* fb, int64_t offset = -1,
+                                int64_t size = -1) {
+    if (offset < -1) {
+        die("Invalid fetch offset: %" PRId64, offset);
+    }
+    if (size == 0 || size < -1) {
+        die("Invalid fetch size: %" PRId64, size);
+    }
     uint64_t fetch_size = get_uint_var(FB_VAR_MAX_FETCH_SIZE, fb);
     if (fetch_size == 0) {
         die("Unable to get %s. Device does not support fetch command.", FB_VAR_MAX_FETCH_SIZE);
@@ -1434,25 +1445,75 @@ static uint64_t fetch_partition(const std::string& partition, borrowed_fd fd,
     if (partition_size <= 0) {
         die("Invalid partition size for partition %s: %" PRId64, partition.c_str(), partition_size);
     }
-
-    uint64_t offset = 0;
-    while (offset < partition_size) {
-        uint64_t chunk_size = std::min(fetch_size, partition_size - offset);
-        if (fb->FetchToFd(partition, fd, offset, chunk_size) != fastboot::RetCode::SUCCESS) {
-            die("Unable to fetch %s (offset=%" PRIx64 ", size=%" PRIx64 ")", partition.c_str(),
-                offset, chunk_size);
-        }
-        offset += chunk_size;
+    uint64_t start_offset = (offset >= 0) ? static_cast<uint64_t>(offset) : 0;
+    if (start_offset >= partition_size) {
+        die("Fetch offset (0x%" PRIx64 ") is beyond partition %s size (0x%" PRIx64 ")",
+            start_offset, partition.c_str(), partition_size);
     }
-    return partition_size;
+
+    uint64_t max_remaining = partition_size - start_offset;
+    if (size > 0 && static_cast<uint64_t>(size) > max_remaining) {
+        die("Fetch size (0x%" PRIx64 ") at offset (0x%" PRIx64
+            ") exceeds partition %s size (0x%" PRIx64 ")",
+            static_cast<uint64_t>(size), start_offset, partition.c_str(), partition_size);
+    }
+    uint64_t total_to_fetch = (size > 0) ? static_cast<uint64_t>(size) : max_remaining;
+    uint64_t end = start_offset + total_to_fetch;
+    if (end > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        die("Fetch range (offset=0x%" PRIx64 ", size=0x%" PRIx64 ") overflows int64_t",
+            start_offset, total_to_fetch);
+    }
+    uint64_t cur_offset = start_offset;
+    while (cur_offset < end) {
+        uint64_t chunk_size = std::min(fetch_size, end - cur_offset);
+        if (fb->FetchToFd(partition, fd, cur_offset, chunk_size) != fastboot::RetCode::SUCCESS) {
+            die("Unable to fetch %s (offset=%" PRIx64 ", size=%" PRIx64 ")", partition.c_str(),
+                cur_offset, chunk_size);
+        }
+        cur_offset += chunk_size;
+    }
+    return total_to_fetch;
 }
 
-static void do_fetch(const std::string& partition, const std::string& slot_override,
-                     const std::string& outfile, fastboot::IFastBootDriver* fb) {
+void do_fetch(const std::string& partition, const std::string& slot_override,
+              const std::string& outfile, fastboot::IFastBootDriver* fb, int64_t offset,
+              int64_t size) {
     unique_fd fd(TEMP_FAILURE_RETRY(
             open(outfile.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_BINARY, 0644)));
-    auto fetch = std::bind(fetch_partition, _1, borrowed_fd(fd), fb);
+    if (fd < 0) {
+        die("Unable to open '%s': %s", outfile.c_str(), strerror(errno));
+    }
+    auto fetch = [&](const std::string& part) {
+        fetch_partition(part, borrowed_fd(fd), fb, offset, size);
+    };
     do_for_partitions(fb, partition, slot_override, fetch, false /* force slot */);
+}
+
+void do_fetch(std::vector<std::string>* args, const std::string& slot_override,
+              fastboot::IFastBootDriver* fb) {
+    std::string partition = next_arg(args);
+    std::string outfile = next_arg(args);
+    int64_t offset = -1;
+    int64_t size = -1;
+    if (!args->empty()) {
+        std::string offset_str = next_arg(args);
+        uint64_t parsed_offset = 0;
+        if (!android::base::ParseUint(offset_str, &parsed_offset) ||
+            parsed_offset > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            syntax_error("invalid offset '%s'", offset_str.c_str());
+        }
+        offset = static_cast<int64_t>(parsed_offset);
+        if (!args->empty()) {
+            std::string size_str = next_arg(args);
+            uint64_t parsed_size = 0;
+            if (!android::base::ParseUint(size_str, &parsed_size) || parsed_size == 0 ||
+                parsed_size > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                syntax_error("invalid size '%s'", size_str.c_str());
+            }
+            size = static_cast<int64_t>(parsed_size);
+        }
+    }
+    do_fetch(partition, slot_override, outfile, fb, offset, size);
 }
 
 // Return immediately if not flashing a vendor boot image. If flashing a vendor boot image,
@@ -2610,9 +2671,7 @@ int FastBootTool::Main(int argc, char* argv[]) {
             }
             fb->SnapshotUpdateCommand(arg);
         } else if (command == FB_CMD_FETCH) {
-            std::string partition = next_arg(&args);
-            std::string outfile = next_arg(&args);
-            do_fetch(partition, fp->slot_override, outfile, fp->fb);
+            do_fetch(&args, fp->slot_override, fp->fb);
         } else {
             syntax_error("unknown command %s", command.c_str());
         }

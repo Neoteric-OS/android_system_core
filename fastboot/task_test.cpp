@@ -18,11 +18,23 @@
 #include "fastboot.h"
 #include "fastboot_driver_mock.h"
 
+#include <fcntl.h>
+#include <string.h>
+#include <unistd.h>
+
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <iostream>
 #include <memory>
+#include <string>
+#include "android-base/file.h"
 #include "android-base/strings.h"
+#include "android-base/unique_fd.h"
 #include "gmock/gmock.h"
+#include "liblp/builder.h"
+#include "liblp/liblp.h"
+#include "liblp/metadata_format.h"
+#include "sparse/sparse.h"
 
 using android::base::Split;
 using testing::_;
@@ -367,4 +379,73 @@ TEST_F(ParseTest, OptimizedFlashSuperPatternMatchTest) {
         };
         ASSERT_EQ(IsOptimized(fp.get(), tasks), test.second);
     }
+}
+
+static std::string GetTestDataPath(const std::string& file) {
+    std::string path = "testdata/" + file;
+    if (access(path.c_str(), R_OK) == 0) {
+        return path;
+    }
+    return android::base::GetExecutableDirectory() + "/testdata/" + file;
+}
+
+// Regression test for b/376407624: the sparse container returned by
+// SparseForSuper() must declare enough capacity to cover every block it writes.
+// Dynamic partitions start at first_logical_sector, so blocks land well past the
+// size of the source image. If the header under-declares total_blks, bootloaders
+// such as GBL reject the trailing chunk with OutOfRange.
+TEST(SparseForSuperTest, SparseHeaderCoversDynamicPartitionExtents) {
+    std::string contents;
+    ASSERT_TRUE(android::base::ReadFileToString(GetTestDataPath("super_empty.img"), &contents));
+
+    auto metadata = android::fs_mgr::ReadFromImageBlob(contents.data(), contents.size());
+    ASSERT_NE(metadata, nullptr);
+    auto builder = android::fs_mgr::MetadataBuilder::New(*metadata.get());
+    ASSERT_NE(builder, nullptr);
+
+    auto part = builder->FindPartition("system_a");
+    ASSERT_NE(part, nullptr);
+
+    auto system_img = GetTestDataPath("system.img");
+    android::base::unique_fd fd(open(system_img.c_str(), O_RDONLY));
+    ASSERT_GE(fd.get(), 0);
+    int64_t file_size = get_file_size(fd);
+    ASSERT_GT(file_size, 0);
+
+    part->RemoveExtents();
+    ASSERT_TRUE(builder->ResizePartition(part, file_size));
+
+    uint64_t extent_end = 0;
+    for (const auto& extent : part->extents()) {
+        auto e = extent->AsLinearExtent();
+        ASSERT_NE(e, nullptr);
+        extent_end = std::max(extent_end, e->end_sector() * LP_SECTOR_SIZE);
+    }
+    // Sanity check that the test data actually exercises the offset case.
+    ASSERT_GT(extent_end, static_cast<uint64_t>(file_size));
+
+    SparsePtr sparse_file = SparseForSuper(system_img.c_str(), file_size, part);
+    ASSERT_NE(sparse_file, nullptr);
+
+    TemporaryFile temp;
+    ASSERT_GE(temp.fd, 0);
+    ASSERT_EQ(sparse_file_write(sparse_file.get(), temp.fd, false /* gz */, true /* sparse */,
+                                false /* crc */),
+              0);
+
+    // sparse_header_t: magic at 0, blk_sz at 12, total_blks at 16.
+    ASSERT_EQ(lseek(temp.fd, 0, SEEK_SET), 0);
+    uint8_t header[20];
+    ASSERT_TRUE(android::base::ReadFully(temp.fd, header, sizeof(header)));
+
+    uint32_t magic, blk_sz, total_blks;
+    memcpy(&magic, header + 0, sizeof(magic));
+    memcpy(&blk_sz, header + 12, sizeof(blk_sz));
+    memcpy(&total_blks, header + 16, sizeof(total_blks));
+
+    ASSERT_EQ(magic, 0xed26ff3aU);
+    ASSERT_GT(blk_sz, 0U);
+    EXPECT_GE(static_cast<uint64_t>(total_blks) * blk_sz, extent_end)
+            << "sparse header declares " << total_blks << " blocks of " << blk_sz
+            << " bytes, but blocks are written up to offset " << extent_end;
 }
